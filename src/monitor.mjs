@@ -1,10 +1,12 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { check, collect } from './checks.mjs';
-import { detailedReport, loadState, saveState, updateState } from './state.mjs';
+import { check, collect, loadPublishingHistory } from './checks.mjs';
+import { easternDate, renderDailyReport } from './report.mjs';
+import { dailyReportDate, loadState, saveState, updateState } from './state.mjs';
 
 const stateDir = process.env.STATE_DIRECTORY || process.env.OBSERVABILITY_STATE_DIR || './state';
 const interval = 30_000;
 const dryRun = process.argv.includes('--dry-run');
+const sendPreview = process.argv.includes('--send-preview');
 
 function emailCheck(email, pending) {
   if (!email) return check('email', 'unknown', 'No email delivery recorded yet', { pending });
@@ -28,6 +30,7 @@ async function send(message) {
       to: [process.env.REPORT_TO],
       subject: message.subject,
       text: message.text,
+      html: message.html,
       tags: [{ name: 'nutsnews_observability', value: message.kind }],
     }),
     signal: AbortSignal.timeout(8000),
@@ -64,11 +67,24 @@ async function deliver(state) {
 async function tick() {
   const now = Date.now();
   const state = await loadState(stateDir);
-  const checks = await collect(now, stateDir, state.checks);
+  const needsHistory = dryRun || sendPreview || dailyReportDate(state, now);
+  const [checks, history] = await Promise.all([
+    collect(now, stateDir, state.checks),
+    needsHistory ? loadPublishingHistory(now) : null,
+  ]);
   checks.push(emailCheck(state.email, state.outbox.length));
-  updateState(state, checks, now);
+  updateState(state, checks, now, 8, history);
   if (dryRun) {
-    console.log(detailedReport(state));
+    console.log(renderDailyReport(state, history).text);
+    return;
+  }
+  if (sendPreview) {
+    const messageId = await send({
+      id: `preview/${state.generatedAt}`, kind: 'daily_preview',
+      subject: `[NutsNews] Daily status · ${easternDate(now)} · updated layout`,
+      ...renderDailyReport(state, history),
+    });
+    console.log(`Email accepted | daily_preview | ${messageId}`);
     return;
   }
   await saveState(stateDir, state);
@@ -84,6 +100,6 @@ if (!dryRun) {
 do {
   const start = Date.now();
   await tick();
-  if (dryRun) break;
+  if (dryRun || sendPreview) break;
   await wait(Math.max(1000, interval - (Date.now() - start)));
 } while (true);

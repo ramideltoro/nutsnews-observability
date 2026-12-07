@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateFallback, evaluateIngestion, freshness, check } from '../src/checks.mjs';
+import { evaluateFallback, evaluateIngestion, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
 import { updateState, newState } from '../src/state.mjs';
 import { verifyClaims, authenticator } from '../src/auth.mjs';
+import { renderDailyReport } from '../src/report.mjs';
 
 const time = Date.parse('2026-12-07T13:07:00Z');
 const minutes = 60_000;
@@ -41,6 +42,48 @@ test('daily report uses New York time and is queued once even after the schedule
   updateState(state, [], time);
   updateState(state, [], time + minutes);
   assert.deepEqual(state.outbox.map(message => message.id), ['daily/2026-12-07']);
+  assert.match(state.outbox[0].html, /<h1[^>]*>Daily status<\/h1>/);
+  assert.match(state.outbox[0].text, /NutsNews Daily Status/);
+});
+
+test('publishing chart counts Eastern calendar dates and distinguishes unavailable history from zero', async () => {
+  const now = Date.parse('2026-12-08T01:00:00Z');
+  const rows = [
+    { id: 'future', published_on_site_at: '2026-12-08T02:00:00Z' },
+    { id: 'today', published_on_site_at: '2026-12-08T00:15:00Z' },
+    { id: 'today', published_on_site_at: '2026-12-08T00:15:00Z' },
+    { id: 'yesterday', published_on_site_at: '2026-12-07T04:59:59Z' },
+    { id: 'too-old', published_on_site_at: '2026-12-01T04:59:59Z' },
+  ];
+  const history = await loadPublishingHistory(now, async () => rows);
+  assert.deepEqual(history.days.map(day => day.date), [
+    '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06', '2026-12-07',
+  ]);
+  assert.deepEqual(history.days.map(day => day.count), [0, 0, 0, 0, 0, 1, 1]);
+  assert.equal(await loadPublishingHistory(now, async () => { throw new Error('Backend unavailable'); }), null);
+});
+
+test('Gmail report leads with issues, presents chart values and escapes externally supplied text', () => {
+  const state = newState();
+  state.generatedAt = new Date(time).toISOString();
+  state.checks = [
+    check('articleApi', 'ok', 'Article API healthy', { titles: ['An <img> & a story'] }),
+    check('publishing', 'ok', 'Publishing healthy', { last24Hours: 6, last7Days: 13 }),
+    check('localAI', 'warning', 'HTTP 530'),
+    check('fallback', 'ok', 'OpenAI served the latest review'),
+    check('sources', 'ok', '38 of 49 feeds succeeded', { active: 49, healthy: 38, problems: [{ source: 'Source <one>', status: 'HTTP 403' }] }),
+    check('host', 'ok', 'VPS healthy', { disk: 22, memory: 77, load: 6 }),
+  ];
+  const report = renderDailyReport(state, { days: [{ date: '2026-12-07', count: 6 }] });
+  assert.ok(report.html.indexOf('1 check needs attention') < report.html.indexOf('Publishing by day'));
+  assert.match(report.html, /An &lt;img&gt; &amp; a story/);
+  assert.match(report.html, /Source &lt;one&gt;/);
+  assert.match(report.html, /OpenAI fallback is working/);
+  assert.match(report.html, /RSS fetch success[\s\S]*78%/);
+  assert.match(report.html, /bgcolor="#7d3d20"/);
+  assert.match(report.text, /Dec 7 · 6 public articles/);
+  assert.doesNotMatch(report.html, /<img|<svg|<script|failures24h|\{"/);
+  assert.doesNotMatch(report.text, /\{"/);
 });
 
 test('Google verified email and nonce must match the configured account and login', () => {

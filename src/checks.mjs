@@ -1,6 +1,7 @@
 import { statfs, readFile } from 'node:fs/promises';
 import { availableParallelism, loadavg, totalmem, freemem } from 'node:os';
 import { performance } from 'node:perf_hooks';
+import { easternDate, publishingDays } from './report.mjs';
 
 const minutes = 60_000;
 const hours = 60 * minutes;
@@ -63,7 +64,7 @@ async function timed(id, fn, severity = 'critical') {
   return { ...result, durationMs: Math.round(performance.now() - start) };
 }
 
-async function backendRead(operation, body) {
+async function backendRead(operation, body, signal = AbortSignal.timeout(8500)) {
   const res = await request(`${backend}/api/app/db/${operation}`, {
     method: 'POST',
     headers: {
@@ -71,8 +72,38 @@ async function backendRead(operation, body) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ providerMode, ...body }),
+    signal,
   });
   return res.json();
+}
+
+export async function loadPublishingHistory(now, read = backendRead) {
+  const dayKeys = publishingDays(now);
+  const counts = new Map(dayKeys.map(day => [day, 0]));
+  const seen = new Set();
+  const limit = 1000;
+  const signal = AbortSignal.timeout(6000);
+  const result = () => ({ days: dayKeys.map(date => ({ date, count: counts.get(date) })) });
+
+  try {
+    for (let offset = 0; offset < 10_000; offset += limit) {
+      const rows = requireRows(await read('load-article-sitemap-items-page', { limit, offset }, signal));
+      for (const row of rows) {
+        if (!row.published_on_site_at) return result();
+        const timestamp = Date.parse(row.published_on_site_at);
+        const date = easternDate(timestamp);
+        if (date < dayKeys[0]) return result();
+        if (timestamp <= now && counts.has(date) && !seen.has(row.id)) {
+          seen.add(row.id);
+          counts.set(date, counts.get(date) + 1);
+        }
+      }
+      if (rows.length < limit) return result();
+    }
+  } catch {
+    // Failed or incomplete history must not be shown as days with zero stories.
+  }
+  return null;
 }
 
 function requireRows(rows) {

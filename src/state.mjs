@@ -1,5 +1,6 @@
 import { mkdir, rename, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { renderDailyReport } from './report.mjs';
 
 const alertLevels = new Set(['warning', 'critical']);
 const reportTime = new Intl.DateTimeFormat('en-CA', {
@@ -33,25 +34,13 @@ const reportStamp = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short',
 });
 
-export function detailedReport(state) {
-  const rows = state.checks.flatMap(row => {
-    const values = Object.keys(row.metrics ?? {}).length ? '    ' + JSON.stringify(row.metrics) : null;
-    return [`${row.level.toUpperCase()} | ${row.label} | ${row.detail}${row.durationMs === undefined ? '' : ` | ${row.durationMs} ms`}`, values].filter(Boolean);
-  });
-  const incidents = state.history.filter(event => Date.parse(state.generatedAt) - Date.parse(event.at) < 86_400_000);
-  return [
-    `NutsNews status for ${reportStamp.format(new Date(state.generatedAt))} ET`,
-    '',
-    ...rows,
-    '',
-    'Incident activity in the last 24 hours',
-    ...(incidents.length ? incidents.slice(0, 20).map(event => `${reportStamp.format(new Date(event.at))} ET | ${event.level.toUpperCase()} | ${event.label} | ${event.detail}`) : ['No changes recorded.']),
-    '',
-    'Dashboard https://observability.nutsnews.com/',
-  ].join('\n');
+export function dailyReportDate(state, now, reportHour = 8) {
+  const local = Object.fromEntries(reportTime.formatToParts(new Date(now)).map(part => [part.type, part.value]));
+  const date = `${local.year}-${local.month}-${local.day}`;
+  return Number(local.hour) >= reportHour && state.reportDate !== date ? date : null;
 }
 
-export function updateState(state, checks, now, reportHour = 8) {
+export function updateState(state, checks, now, reportHour = 8, publicationHistory = null) {
   const iso = new Date(now).toISOString();
   state.generatedAt = iso;
   state.checks = checks;
@@ -91,11 +80,13 @@ export function updateState(state, checks, now, reportHour = 8) {
     }
   }
 
-  const local = Object.fromEntries(reportTime.formatToParts(new Date(now)).map(part => [part.type, part.value]));
-  const date = `${local.year}-${local.month}-${local.day}`;
-  if (Number(local.hour) >= reportHour && state.reportDate !== date) {
+  const date = dailyReportDate(state, now, reportHour);
+  if (date) {
     state.reportDate = date;
-    state.outbox.push({ id: `daily/${date}`, kind: 'daily', subject: `[NutsNews] Daily status · ${date}`, text: detailedReport(state), queuedAt: iso });
+    state.outbox.push({
+      id: `daily/${date}`, kind: 'daily', subject: `[NutsNews] Daily status · ${date}`,
+      ...renderDailyReport(state, publicationHistory), queuedAt: iso,
+    });
   }
   return state;
 }

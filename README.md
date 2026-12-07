@@ -2,6 +2,8 @@
 
 Private production dashboard at [observability.nutsnews.com](https://observability.nutsnews.com/). The collector monitors NutsNews continuously, sends a daily status report at **8:00 a.m. America/New_York**, and sends incident and recovery emails when check severity changes.
 
+The daily email leads with active issues and publishing totals. It includes a seven-day chart based on public publication timestamps in New York time, RSS and server resource bars, and component details. Charts are built into the email markup so Gmail can display them with images disabled. A readable plain-text version accompanies the HTML. If publication history cannot be retrieved, the report still sends with the chart marked unavailable.
+
 ## Production checks
 
 | Signal | How it is checked | When it alerts |
@@ -40,5 +42,7 @@ The production host is the NutsNews VPS. The dashboard binds to loopback port 47
 6. Confirm the phone or desktop Google flow, deny an unlisted account, and confirm the daily report and incident emails.
 
 The monitor owns the persistent state and outbox at `/var/lib/nutsnews-observability/state.json`. The web user can read the snapshot through the service group. It has no access to the backend and email credentials. Resend uses a dedicated domain-scoped sending key and idempotency keys. Unsent reports and notifications remain queued across service restarts.
+
+To send the configured recipient a fresh layout preview, run the collector entry point with `--send-preview` and the monitor service's environment. The preview does not advance the daily schedule or write collector state.
 
 For deployment and incident procedures, see the [NutsNews documentation repository](https://github.com/ramideltoro/nutsnews-docs).
