@@ -1,0 +1,25 @@
+[Unit]
+Description=NutsNews observability Cloudflare Tunnel
+Wants=network-online.target
+After=network-online.target nutsnews-observability-web.service
+
+[Service]
+Type=simple
+DynamicUser=true
+LoadCredential=tunnel-token:/etc/nutsnews-observability/tunnel-token
+ExecStart=/usr/local/bin/nutsnews-observability-cloudflared --no-autoupdate tunnel run --token-file ${CREDENTIALS_DIRECTORY}/tunnel-token
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

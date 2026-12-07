@@ -1,0 +1,31 @@
+[Unit]
+Description=NutsNews production health collector and email notifier
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=nutobs-monitor
+Group=nutobs
+WorkingDirectory=/opt/nutsnews-observability
+EnvironmentFile=/etc/nutsnews-observability/monitor.env
+StateDirectory=nutsnews-observability
+StateDirectoryMode=0750
+UMask=0027
+ExecStart=/usr/bin/node src/monitor.mjs
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

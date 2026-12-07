@@ -1,0 +1,12 @@
+{
+  "name": "nutsnews-observability",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "monitor": "node src/monitor.mjs",
+    "start": "node src/web.mjs"
+  }
+}
