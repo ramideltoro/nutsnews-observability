@@ -12,12 +12,15 @@ The daily email leads with active issues and publishing totals. It includes a se
 | Publishing | Latest actual publish timestamp in production PostgreSQL | Degraded at 6 hours and critical at 12 hours |
 | Database snapshot and public feed delivery | Compare the newest publishable article, materialized snapshot, and public API separately | Degraded after 5 minutes and critical after 15 minutes |
 | Edge feed | Compare the published Cloudflare snapshot with the materialized database snapshot | Same delivery thresholds, confirmed over three consecutive probes |
+| Translated edge feeds | Check French, Japanese, Swiss German, German, and Greek against the database snapshot | Same delivery thresholds. Sampled every 5 minutes |
+| VPS origin and DNS failover controller | Check primary origin readiness directly and the controller heartbeat | When readiness or the controller heartbeat fails |
 | Vercel failover origin | Validate the standby origin's public readiness response | On failed readiness, including disabled deployments. Sampled every 5 minutes |
 | Database and scheduler | Authenticated read through the production API, newest scheduled run, and recent shard activity | DB read failure, scheduled-run failure, degraded at 12 minutes with no run, critical at 20 minutes |
 | RSS sources | Latest status and age for active sources | Degraded below 85% healthy and critical below 25%. Sampled every 5 minutes |
 | Primary AI and OpenAI fallback | Verify the primary endpoint and installed Qwen model, and check recorded fallback production decisions | Primary unavailable, fallback technical error, including an HTTP 429 |
 | Backup and restore | Latest successful backend backup and Grafana metrics for verification and restore drill | Unhealthy verification or restore, missing telemetry, or overdue backup. Sampled every 5 minutes |
 | VPS and email | Disk, available memory, CPU load, and last mail handoff | Resource exhaustion or mail delivery failure |
+| VPS out-of-memory events | Use the operations collector's kernel evidence to count processes killed in the past 24 hours | Warning on one kill, critical on repeated kills. Sampled every 5 minutes |
 | External heartbeat | Grafana Cloud Synthetics calls the monitor's health endpoint | Dashboard web process or collector unavailable, independent of this VPS |
 
 The fallback check observes real Worker reviews and creates no billable LLM requests. Healthy editorial rejections count as successful AI responses, while technical failures open incidents. A quiet interval appears as unknown when there is no recent evidence. The public heartbeat exposes only HTTP 200 or 503 with a generic body.

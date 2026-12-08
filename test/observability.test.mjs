@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
+import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, evaluateKernelMemory, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
 import { updateState, newState } from '../src/state.mjs';
 import { verifyClaims, authenticator } from '../src/auth.mjs';
 import { renderDailyReport } from '../src/report.mjs';
@@ -45,6 +45,19 @@ test('brief edge inconsistency does not open an incident, while consecutive lag 
   const second = confirmCheckChange(lagging, first);
   assert.equal(second.level, 'ok');
   assert.equal(confirmCheckChange(lagging, second).level, 'critical');
+});
+
+test('kernel memory check distinguishes fresh process kills from old evidence and duplicate log lines', () => {
+  const now = Date.parse('2026-01-01T01:00:00Z');
+  const old = 'Dec 29 00:00:00 vps kernel: Memory cgroup out of memory: Killed process 11 (next-server)';
+  const recent = 'Dec 31 23:00:00 vps kernel: Memory cgroup out of memory: Killed process 21 (next-server)';
+  const invocation = 'Dec 31 23:00:00 vps kernel: next-server invoked oom-killer';
+  const evidence = { available: true, _collector_cache: { collected_at: new Date(now).toISOString() } };
+  assert.equal(evaluateKernelMemory({ ...evidence, recent_lines: [old] }, now).level, 'ok');
+  const result = evaluateKernelMemory({ ...evidence, recent_lines: [old, recent, invocation] }, now);
+  assert.equal(result.level, 'warning');
+  assert.equal(result.metrics.kills24h, 1);
+  assert.equal(result.metrics.lastKill, '2025-12-31T23:00:00.000Z');
 });
 
 test('incident email is deduplicated, unknown evidence does not resolve it, and recovery sends once', () => {

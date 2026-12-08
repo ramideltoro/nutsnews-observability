@@ -9,8 +9,11 @@ const providerMode = 'backend_postgres_primary';
 const publicSite = process.env.NUTSNEWS_PUBLIC_URL || 'https://www.nutsnews.com';
 const backend = process.env.NUTSNEWS_BACKEND_API_URL || 'https://backend.nutsnews.com';
 const localAI = 'https://ai.nutsnews.com/health';
-const edge = 'https://nutsnews-worker-0.nutsnews.workers.dev/public-feed-snapshot?lang=en&pageSize=1';
+const edge = 'https://nutsnews-worker-0.nutsnews.workers.dev/public-feed-snapshot';
+const edgeLanguages = ['fr', 'ja', 'de-CH', 'de', 'el'];
+const primaryOrigin = 'https://vps.nutsnews.com/readyz';
 const secondary = 'https://nutsnews.vercel.app/readyz';
+const dnsFailover = 'https://nutsnews-dns-failover.nutsnews.workers.dev/healthz';
 
 const checks = {
   website: ['Public website', 'Reader experience'],
@@ -19,7 +22,10 @@ const checks = {
   databaseFeed: ['Database feed snapshot', 'Reader experience'],
   readerFeed: ['Public feed delivery', 'Reader experience'],
   edge: ['Edge feed snapshot', 'Reader experience'],
+  localizedEdge: ['Translated edge feeds', 'Reader experience'],
+  primaryOrigin: ['VPS origin readiness', 'Reader experience'],
   failoverOrigin: ['Vercel failover origin', 'Reader experience'],
+  dnsFailover: ['DNS failover controller', 'Reader experience'],
   database: ['Production database', 'Ingestion and storage'],
   ingestion: ['RSS scheduler', 'Ingestion and storage'],
   sources: ['RSS sources', 'Ingestion and storage'],
@@ -27,6 +33,7 @@ const checks = {
   localAI: ['Primary AI reviewer', 'AI curation'],
   fallback: ['OpenAI fallback', 'AI curation'],
   host: ['Observability VPS', 'Monitoring'],
+  kernelMemory: ['VPS out-of-memory events', 'Monitoring'],
   email: ['Email delivery', 'Monitoring'],
 };
 
@@ -255,13 +262,57 @@ async function durableFeedTimestamps() {
   }
 }
 
+async function loadEdgeSnapshot(language) {
+  const query = new URLSearchParams({ lang: language, pageSize: '1' });
+  const data = await (await request(`${edge}?${query}`)).json();
+  if (data.languageCode !== language) throw new SyntaxError('Unexpected edge language');
+  return data;
+}
+
 async function edgeCheck() {
-  const data = await (await request(edge)).json();
+  const data = await loadEdgeSnapshot('en');
   const first = requireRows(data.articles)[0];
   if (!first?.published_on_site_at) return check('edge', 'critical', 'Edge snapshot is unavailable or empty');
   return check('edge', 'ok', 'Edge snapshot returned a story', {
     latest: first.published_on_site_at, refreshedAt: data.refreshedAt, articleCount: data.articleCount,
   });
+}
+
+async function localizedEdgeCheck(durableLatest, now, previous) {
+  const result = await Promise.all(edgeLanguages.map(async language => {
+    try {
+      const data = await loadEdgeSnapshot(language);
+      const latest = requireRows(data.articles)[0]?.published_on_site_at;
+      if (!latest) return { language, level: 'warning', detail: 'Snapshot has no articles' };
+      const prior = previous?.metrics.feeds?.find(feed => feed.language === language);
+      const row = compareFeedDelivery('localizedEdge', durableLatest, latest, now, {
+        current: 'Snapshot is current', pending: 'Newest article has not reached the snapshot',
+      }, { metrics: prior });
+      return { language, level: row.level, detail: row.detail, ...row.metrics };
+    } catch (error) {
+      return { language, level: 'warning', detail: safeError(error) };
+    }
+  }));
+  const levels = ['critical', 'warning', 'unknown', 'ok'];
+  const level = levels.find(value => result.some(feed => feed.level === value));
+  const affected = result.filter(feed => feed.level === level).map(feed => feed.language).join(', ');
+  const detail = level === 'ok' ? 'All five translated snapshots match the saved feed'
+    : level === 'unknown' ? 'Freshness comparison is unavailable' : `Check translated snapshots for ${affected}`;
+  return check('localizedEdge', level, detail, { feeds: result });
+}
+
+async function primaryOriginCheck() {
+  const data = await (await request(primaryOrigin)).json();
+  if (data.ready !== true || data.deploymentTarget !== 'production-vps') {
+    return check('primaryOrigin', 'critical', 'Primary origin returned an unexpected readiness response');
+  }
+  return check('primaryOrigin', 'ok', 'Primary VPS origin is ready');
+}
+
+async function dnsFailoverCheck() {
+  const response = await request(dnsFailover);
+  if ((await response.text()).trim() !== 'ok') throw new SyntaxError('Unexpected controller response');
+  return check('dnsFailover', 'ok', 'DNS failover controller is reachable');
 }
 
 async function failoverOriginCheck() {
@@ -340,6 +391,32 @@ async function hostCheck(stateDir) {
   return check('host', level, `Disk ${disk}% used · memory ${memory}% available · 5-minute load ${load}% of CPU capacity`, { disk, memory, load });
 }
 
+export function evaluateKernelMemory(evidence, now) {
+  const collected = Date.parse(evidence?._collector_cache?.collected_at);
+  if (evidence?.available !== true || !Array.isArray(evidence.recent_lines) || !(now - collected < 20 * minutes)) {
+    return check('kernelMemory', 'warning', 'Kernel memory evidence is unavailable or stale');
+  }
+  const year = new Date(now).getUTCFullYear();
+  const kills = evidence.recent_lines.flatMap(line => {
+    const event = /^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s.*\b[Kk]illed process \d+\b/.exec(line);
+    if (!event) return [];
+    const currentYear = Date.parse(`${event[1]} ${year} UTC`);
+    const at = currentYear > now ? Date.parse(`${event[1]} ${year - 1} UTC`) : currentYear;
+    return Number.isFinite(at) ? [at] : [];
+  });
+  const recent = kills.filter(at => now - at < 24 * hours).length;
+  const lastKill = kills.length ? new Date(Math.max(...kills)).toISOString() : null;
+  const metrics = { kills24h: recent, lastKill };
+  if (recent) return check('kernelMemory', recent > 1 ? 'critical' : 'warning', `${recent} process ${recent > 1 ? 'kills' : 'kill'} from memory exhaustion in the past 24 hours`, metrics);
+  return check('kernelMemory', 'ok', lastKill ? `No kills in 24 hours · last ${ageLabel(now - Date.parse(lastKill))} ago` : 'No out-of-memory kills in the past seven days', metrics);
+}
+
+async function kernelMemoryCheck(now) {
+  const path = '/opt/nutsnews/portal-assets/data/status.json';
+  const status = JSON.parse(await readFile(path, 'utf8'));
+  return evaluateKernelMemory(status.resources?.oom_evidence, now);
+}
+
 export async function collect(now, stateDir, previous) {
   const cached = id => previous.find(item => item.id === id);
   const slow = (id, fn) => {
@@ -347,14 +424,18 @@ export async function collect(now, stateDir, previous) {
     return last && now - Date.parse(last.checkedAt) < 5 * minutes
       ? last : timed(id, fn, 'warning').then(row => ({ ...row, checkedAt: new Date(now).toISOString() }));
   };
-  const [website, articleApi, database, publishing, durable, edgeProbe, failover, primary, fallback, sources, backups, host] = await Promise.all([
+  const durableRead = durableFeedTimestamps();
+  const [website, articleApi, database, publishing, durable, edgeProbe, localized, origin, failover, dns, primary, fallback, sources, backups, host, kernelMemory] = await Promise.all([
     timed('website', websiteCheck),
     timed('articleApi', articleApiCheck),
     databaseChecks(now),
     timed('publishing', () => publishingCheck(now), 'unknown'),
-    durableFeedTimestamps(),
+    durableRead,
     timed('edge', edgeCheck),
+    slow('localizedEdge', async () => localizedEdgeCheck((await durableRead).snapshot, now, cached('localizedEdge'))),
+    timed('primaryOrigin', primaryOriginCheck),
     slow('failoverOrigin', failoverOriginCheck),
+    slow('dnsFailover', dnsFailoverCheck),
     timed('localAI', async () => {
       const data = await (await request(localAI)).json();
       if (data.ok !== true || data.defaultModel !== 'qwen2.5:3b' || !data.availableModels?.includes('qwen2.5:3b')) {
@@ -366,6 +447,7 @@ export async function collect(now, stateDir, previous) {
     slow('sources', () => sourcesCheck(now)),
     slow('backups', backupCheck),
     timed('host', () => hostCheck(stateDir)),
+    slow('kernelMemory', () => kernelMemoryCheck(now)),
   ]);
   const databaseFeed = compareFeedDelivery('databaseFeed', durable.primary, durable.snapshot, now, {
     current: 'Snapshot matches the latest published article', pending: 'A published article is missing from the database feed snapshot',
@@ -378,6 +460,6 @@ export async function collect(now, stateDir, previous) {
   }, cached('edge'));
   const snapshot = confirmCheckChange({ ...edgeProbe, ...edgeDelivery, metrics: { ...edgeProbe.metrics, ...edgeDelivery.metrics } }, cached('edge'));
   const resourceCheck = host.metrics.disk >= 95 || host.metrics.memory <= 5 ? host : confirmCheckChange(host, cached('host'));
-  return [website, articleApi, publishing, databaseFeed, readerFeed, snapshot, failover, ...database, sources, backups, primary, fallback, resourceCheck]
+  return [website, articleApi, publishing, databaseFeed, readerFeed, snapshot, localized, origin, failover, dns, ...database, sources, backups, primary, fallback, resourceCheck, kernelMemory]
     .map(row => ({ checkedAt: new Date(now).toISOString(), ...row }));
 }
