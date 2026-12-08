@@ -50,7 +50,7 @@ function status(level) {
 function describeCheck(row, checks) {
   if (row.id === 'localAI' && row.level === 'warning' && row.detail === 'HTTP 530') {
     const fallbackWorks = checks.some(check => check.id === 'fallback' && check.level === 'ok');
-    return 'The home AI service is unreachable (HTTP 530).' + (fallbackWorks ? ' OpenAI fallback is working.' : '');
+    return 'The primary AI endpoint is unreachable (HTTP 530).' + (fallbackWorks ? ' OpenAI fallback is working.' : '');
   }
   return row.detail;
 }

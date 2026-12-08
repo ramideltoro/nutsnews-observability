@@ -45,14 +45,21 @@ function dashboard(state) {
   const titles = state.checks.find(row => row.id === 'articleApi')?.metrics?.titles ?? [];
   const rssProblems = state.checks.find(row => row.id === 'sources')?.metrics?.problems ?? [];
   const checks = [...groups].map(([group, rows]) => `<section class="groups"><h3>${escape(group)}</h3><ul class="rows">${rows.map(row => `<li class="row"><div><strong>${escape(row.label)}</strong><span class="detail">${escape(row.detail)}${row.durationMs === undefined ? '' : ` · ${row.durationMs} ms`}</span></div><span class="pill ${row.level}">${levels[row.level]}</span></li>`).join('')}</ul></section>`).join('');
-  const timeline = state.history.slice(0, 10).map(event => `<li><time datetime="${escape(event.at)}">${displayTime(event.at)}</time><div><strong class="${event.level}">${levels[event.level]}</strong> · ${escape(event.label)}</div><p>${escape(event.detail)}</p></li>`).join('');
+  const timeline = [...Map.groupBy(state.history.slice(0, 30), event => `${event.id}/${event.level}`).values()].slice(0, 10)
+    .map(([event, ...previous]) => `<li><time datetime="${escape(event.at)}">${displayTime(event.at)}</time><div><strong class="${event.level}">${levels[event.level]}</strong> · ${escape(event.label)}${previous.length ? ` · ${previous.length + 1} events` : ''}</div><p>${escape(event.detail)}</p></li>`).join('');
+  const openIncidents = Object.entries(state.incidents).sort(([, a], [, b]) => Number(b.level === 'critical') - Number(a.level === 'critical'))
+    .map(([id, incident]) => {
+      const row = state.checks.find(check => check.id === id);
+      return `<li><time datetime="${escape(incident.since)}">Open since ${displayTime(incident.since)}</time><div><strong class="${incident.level}">${levels[incident.level]}</strong> · ${escape(row?.label ?? id)}</div><p>${escape(row?.detail ?? 'Awaiting a new measurement')}</p></li>`;
+    }).join('');
   const simpleList = items => `<ul class="titles">${items.map(text => `<li>${escape(text)}</li>`).join('')}</ul>`;
   return layout('NutsNews Observability', `<div class="shell"><header class="top"><span class="brand"><b>Nuts</b>News</span><form method="post" action="/signout"><button type="submit">Sign out</button></form></header><main>
 <section class="hero"><div><h1>Production health</h1><p class="muted">Live checks and incidents for NutsNews</p></div><p class="small">Last checked <time datetime="${escape(state.generatedAt)}">${displayTime(state.generatedAt)}</time></p></section>
 ${stale(state) ? '<p class="notice">Monitoring data is stale. Check the collector before relying on these results.</p>' : ''}
 <div class="cards"><div class="card"><strong class="ok">${count('ok')}</strong><span>Healthy checks</span></div><div class="card"><strong class="warning">${count('warning')}</strong><span>Degraded checks</span></div><div class="card"><strong class="critical">${count('critical')}</strong><span>Critical checks</span></div><div class="card"><strong>${Number.isFinite(signal?.last24Hours) ? signal.last24Hours : '—'}</strong><span>Articles published in 24 hr</span></div></div>
 <div class="grid"><section class="panel"><h2>Component checks</h2>${checks || '<p class="titles muted">The first monitoring cycle is pending.</p>'}</section><div>
-<section class="panel"><h2>Recent incidents</h2>${timeline ? `<ul class="events">${timeline}</ul>` : '<p class="titles muted">No incident changes recorded.</p>'}</section>
+<section class="panel"><h2>Open incidents</h2>${openIncidents ? `<ul class="events">${openIncidents}</ul>` : '<p class="titles muted">No incidents are open.</p>'}</section>
+<section class="panel subpanel"><h2>Recent incidents</h2>${timeline ? `<ul class="events">${timeline}</ul>` : '<p class="titles muted">No incident changes recorded.</p>'}</section>
 ${titles.length ? `<section class="panel subpanel"><h2>Latest public articles</h2>${simpleList(titles)}</section>` : ''}
 ${rssProblems.length ? `<section class="panel subpanel"><h2>RSS failures</h2>${simpleList(rssProblems.map(feed => `${feed.source} · ${feed.status}`))}</section>` : ''}
 </div></div></main></div>`, true);

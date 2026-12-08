@@ -1,0 +1,27 @@
+[Unit]
+Description=NutsNews primary article AI reviewer
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=simple
+DynamicUser=true
+EnvironmentFile=/etc/nutsnews-article-ai/reviewer.env
+Environment=PORT=8788 OLLAMA_URL=http://127.0.0.1:11434 OLLAMA_MODEL=qwen2.5:3b OLLAMA_KEEP_ALIVE=24h REQUEST_TIMEOUT_MS=30000
+ExecStart=/usr/bin/node /opt/nutsnews-article-ai/server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=192M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

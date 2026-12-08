@@ -9,18 +9,22 @@ const providerMode = 'backend_postgres_primary';
 const publicSite = process.env.NUTSNEWS_PUBLIC_URL || 'https://www.nutsnews.com';
 const backend = process.env.NUTSNEWS_BACKEND_API_URL || 'https://backend.nutsnews.com';
 const localAI = 'https://ai.nutsnews.com/health';
-const edge = 'https://nutsnews-worker-0.nutsnews.workers.dev/public-feed-snapshot/status';
+const edge = 'https://nutsnews-worker-0.nutsnews.workers.dev/public-feed-snapshot?lang=en&pageSize=1';
+const secondary = 'https://nutsnews.vercel.app/readyz';
 
 const checks = {
   website: ['Public website', 'Reader experience'],
   articleApi: ['Public article API', 'Reader experience'],
   publishing: ['Article publishing', 'Reader experience'],
+  databaseFeed: ['Database feed snapshot', 'Reader experience'],
+  readerFeed: ['Public feed delivery', 'Reader experience'],
   edge: ['Edge feed snapshot', 'Reader experience'],
+  failoverOrigin: ['Vercel failover origin', 'Reader experience'],
   database: ['Production database', 'Ingestion and storage'],
   ingestion: ['RSS scheduler', 'Ingestion and storage'],
   sources: ['RSS sources', 'Ingestion and storage'],
   backups: ['Backend backups and restore', 'Ingestion and storage'],
-  localAI: ['Home AI reviewer', 'AI curation'],
+  localAI: ['Primary AI reviewer', 'AI curation'],
   fallback: ['OpenAI fallback', 'AI curation'],
   host: ['Observability VPS', 'Monitoring'],
   email: ['Email delivery', 'Monitoring'],
@@ -179,8 +183,37 @@ async function articleApiCheck() {
   if (!articles.length || typeof articles[0].title !== 'string') throw new SyntaxError('Unexpected feed');
   const latest = latestIso(articles.map(row => row.published_on_site_at));
   return check('articleApi', 'ok', `HTTP ${response.status} · ${articles.length} articles returned`, {
-    count: articles.length, latest, titles: articles.slice(0, 3).map(row => row.title),
+    count: articles.length, latest, cache: response.headers.get('cf-cache-status'),
+    titles: articles.slice(0, 3).map(row => row.title),
   });
+}
+
+export function compareFeedDelivery(id, source, observed, now, description, previous) {
+  const expected = Date.parse(source);
+  const actual = Date.parse(observed);
+  const metrics = { expectedLatest: source, observedLatest: observed };
+  if (!Number.isFinite(expected) || !Number.isFinite(actual)) {
+    return check(id, 'unknown', 'Freshness comparison is unavailable', metrics);
+  }
+  if (actual >= expected) return check(id, 'ok', description.current, metrics);
+  const lastMissing = Date.parse(previous?.metrics?.firstMissing);
+  const firstMissing = lastMissing > actual ? Math.min(lastMissing, expected) : expected;
+  metrics.firstMissing = new Date(firstMissing).toISOString();
+  const age = now - firstMissing;
+  const level = age >= 15 * minutes ? 'critical' : age >= 5 * minutes ? 'warning' : 'ok';
+  return check(id, level, `${description.pending} · at least ${ageLabel(age)} behind`, metrics);
+}
+
+export function confirmCheckChange(row, previous, requiredSamples = 3) {
+  if (!previous || row.level === previous.level || row.level === 'unknown' || previous.level === 'unknown') return row;
+  const count = previous.pending?.level === row.level ? previous.pending.count + 1 : 1;
+  if (count >= requiredSamples) return row;
+  return {
+    ...row,
+    level: previous.level,
+    detail: `${row.detail} · confirming change (${count}/${requiredSamples})`,
+    pending: { level: row.level, count },
+  };
 }
 
 async function databaseChecks(now) {
@@ -210,11 +243,39 @@ async function publishingCheck(now) {
   };
 }
 
-async function edgeCheck(now) {
+async function durableFeedTimestamps() {
+  try {
+    const [primary, snapshot] = await Promise.all([
+      backendRead('load-published-articles', { limit: 1 }),
+      backendRead('load-public-feed-snapshot', { limit: 1 }),
+    ]);
+    return { primary: requireRows(primary)[0]?.published_on_site_at, snapshot: requireRows(snapshot)[0]?.published_on_site_at };
+  } catch {
+    return {};
+  }
+}
+
+async function edgeCheck() {
   const data = await (await request(edge)).json();
-  if (data.ready !== true || !data.articleCount) return check('edge', 'critical', 'Edge snapshot is unavailable or empty');
-  const result = freshness('edge', data.refreshedAt, now, 6 * hours, 12 * hours, 'Snapshot refreshed');
-  return { ...result, metrics: { ...result.metrics, articleCount: data.articleCount } };
+  const first = requireRows(data.articles)[0];
+  if (!first?.published_on_site_at) return check('edge', 'critical', 'Edge snapshot is unavailable or empty');
+  return check('edge', 'ok', 'Edge snapshot returned a story', {
+    latest: first.published_on_site_at, refreshedAt: data.refreshedAt, articleCount: data.articleCount,
+  });
+}
+
+async function failoverOriginCheck() {
+  const response = await fetch(secondary, { redirect: 'error', signal: AbortSignal.timeout(8500) });
+  const errorCode = response.headers.get('x-vercel-error');
+  if (!response.ok) {
+    const detail = errorCode === 'DEPLOYMENT_DISABLED' ? 'Deployment disabled by Vercel' : 'Failover readiness request failed';
+    return check('failoverOrigin', 'warning', `${detail} (HTTP ${response.status})`, { status: response.status, errorCode });
+  }
+  const data = await response.json();
+  if (data.ready !== true && data.status !== 'ready' && data.ok !== true) {
+    return check('failoverOrigin', 'warning', 'Failover returned an unexpected readiness response');
+  }
+  return check('failoverOrigin', 'ok', 'Vercel failover origin is ready');
 }
 
 async function sourcesCheck(now) {
@@ -231,7 +292,7 @@ async function sourcesCheck(now) {
     else problems.push({ source: feed.source, status: recent ? `HTTP ${row.last_status ?? 'unknown'}` : 'No recent check' });
   }
   const ratio = healthy / active.length;
-  const level = ratio < 0.25 ? 'critical' : ratio < 0.60 ? 'warning' : 'ok';
+  const level = ratio < 0.25 ? 'critical' : ratio < 0.85 ? 'warning' : 'ok';
   return check('sources', level, `${healthy} of ${active.length} active feeds succeeded on their latest check`, {
     active: active.length, healthy, problems: problems.slice(0, 15),
   });
@@ -273,10 +334,10 @@ async function hostCheck(stateDir) {
   const disk = Math.round(100 * (1 - stats.bavail / stats.blocks));
   const available = await readFile('/proc/meminfo', 'utf8').then(text => /^MemAvailable:\s+(\d+)/m.exec(text)?.[1]).catch(() => null);
   const memory = Math.round(100 * (available ? Number(available) * 1024 : freemem()) / totalmem());
-  const load = Math.round(100 * loadavg()[0] / availableParallelism());
+  const load = Math.round(100 * loadavg()[1] / availableParallelism());
   const level = disk >= 95 || memory <= 5 || load >= 220 ? 'critical'
     : disk >= 85 || memory <= 12 || load >= 150 ? 'warning' : 'ok';
-  return check('host', level, `Disk ${disk}% used · memory ${memory}% available · load ${load}% of CPU capacity`, { disk, memory, load });
+  return check('host', level, `Disk ${disk}% used · memory ${memory}% available · 5-minute load ${load}% of CPU capacity`, { disk, memory, load });
 }
 
 export async function collect(now, stateDir, previous) {
@@ -286,30 +347,37 @@ export async function collect(now, stateDir, previous) {
     return last && now - Date.parse(last.checkedAt) < 5 * minutes
       ? last : timed(id, fn, 'warning').then(row => ({ ...row, checkedAt: new Date(now).toISOString() }));
   };
-  const [website, articleApi, database, publishing, snapshot, primary, fallback, sources, backups, host] = await Promise.all([
+  const [website, articleApi, database, publishing, durable, edgeProbe, failover, primary, fallback, sources, backups, host] = await Promise.all([
     timed('website', websiteCheck),
     timed('articleApi', articleApiCheck),
     databaseChecks(now),
     timed('publishing', () => publishingCheck(now), 'unknown'),
-    timed('edge', () => edgeCheck(now)),
+    durableFeedTimestamps(),
+    timed('edge', edgeCheck),
+    slow('failoverOrigin', failoverOriginCheck),
     timed('localAI', async () => {
       const data = await (await request(localAI)).json();
-      if (data.ok === false || data.ollama?.ok === false || data.ollama?.reachable === false || data.modelAvailable === false) {
-        return check('localAI', 'warning', 'Home reviewer responded but its model is unavailable');
+      if (data.ok !== true || data.defaultModel !== 'qwen2.5:3b' || !data.availableModels?.includes('qwen2.5:3b')) {
+        return check('localAI', 'warning', 'Reviewer responded but qwen2.5:3b is unavailable');
       }
-      return check('localAI', 'ok', 'Home AI health endpoint responded');
+      return check('localAI', 'ok', 'Reviewer is reachable with qwen2.5:3b installed');
     }, 'warning'),
     timed('fallback', async () => evaluateFallback(requireRows(await backendRead('load-admin-article-review-rows', { limit: 150 })), now), 'unknown'),
     slow('sources', () => sourcesCheck(now)),
     slow('backups', backupCheck),
     timed('host', () => hostCheck(stateDir)),
   ]);
-  let publishingResult = publishing;
-  const publishedAt = Date.parse(publishing.metrics.latest);
-  const publicAt = Date.parse(articleApi.metrics.latest);
-  if (articleApi.level === 'ok' && Number.isFinite(publishedAt) && Number.isFinite(publicAt) && publishedAt - publicAt >= 30 * minutes && now - publishedAt >= 10 * minutes) {
-    publishingResult = check('publishing', 'critical', 'Newer stories exist in the database but have not reached the public API', { ...publishing.metrics, publicLatest: articleApi.metrics.latest });
-  }
-  return [website, articleApi, publishingResult, snapshot, ...database, sources, backups, primary, fallback, host]
+  const databaseFeed = compareFeedDelivery('databaseFeed', durable.primary, durable.snapshot, now, {
+    current: 'Snapshot matches the latest published article', pending: 'A published article is missing from the database feed snapshot',
+  }, cached('databaseFeed'));
+  const readerFeed = compareFeedDelivery('readerFeed', durable.snapshot, articleApi.metrics.latest, now, {
+    current: 'Public API matches the database feed snapshot', pending: 'The public API is serving an older feed than the database snapshot',
+  }, cached('readerFeed'));
+  const edgeDelivery = edgeProbe.level !== 'ok' ? edgeProbe : compareFeedDelivery('edge', durable.snapshot, edgeProbe.metrics.latest, now, {
+    current: 'Edge feed matches the database feed snapshot', pending: 'The edge feed is serving an older article than the database snapshot',
+  }, cached('edge'));
+  const snapshot = confirmCheckChange({ ...edgeProbe, ...edgeDelivery, metrics: { ...edgeProbe.metrics, ...edgeDelivery.metrics } }, cached('edge'));
+  const resourceCheck = host.metrics.disk >= 95 || host.metrics.memory <= 5 ? host : confirmCheckChange(host, cached('host'));
+  return [website, articleApi, publishing, databaseFeed, readerFeed, snapshot, failover, ...database, sources, backups, primary, fallback, resourceCheck]
     .map(row => ({ checkedAt: new Date(now).toISOString(), ...row }));
 }

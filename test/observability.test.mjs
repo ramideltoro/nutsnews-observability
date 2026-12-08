@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateFallback, evaluateIngestion, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
+import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
 import { updateState, newState } from '../src/state.mjs';
 import { verifyClaims, authenticator } from '../src/auth.mjs';
 import { renderDailyReport } from '../src/report.mjs';
@@ -21,6 +21,30 @@ test('publishing can be stale even with a healthy scheduled run', () => {
   const runs = [{ run_source: 'scheduled', run_started_at: new Date(time - 3 * minutes).toISOString(), success: true, shard_index: 1 }];
   assert.equal(evaluateIngestion(runs, time).level, 'ok');
   assert.equal(freshness('publishing', '2026-11-25T16:10:58Z', time, 360 * minutes, 720 * minutes, 'Last article').level, 'critical');
+});
+
+test('a later publication does not reset persistent feed delivery lag', () => {
+  const observed = new Date(time - 20 * minutes).toISOString();
+  const description = { current: 'Aligned', pending: 'Feed is lagging' };
+  const first = compareFeedDelivery('databaseFeed', new Date(time - 7 * minutes).toISOString(), observed, time, description);
+  assert.equal(first.level, 'warning');
+  const later = compareFeedDelivery('databaseFeed', new Date(time + 9 * minutes).toISOString(), observed, time + 10 * minutes, description, first);
+  assert.equal(later.level, 'critical');
+  assert.equal(later.metrics.firstMissing, first.metrics.firstMissing);
+  const aligned = compareFeedDelivery('databaseFeed', later.metrics.expectedLatest, later.metrics.expectedLatest, time + 10 * minutes, description, later);
+  assert.equal(aligned.level, 'ok');
+  assert.equal(aligned.metrics.firstMissing, undefined);
+});
+
+test('brief edge inconsistency does not open an incident, while consecutive lag does', () => {
+  const healthy = check('edge', 'ok', 'Aligned');
+  const lagging = check('edge', 'critical', 'Feed is lagging');
+  const first = confirmCheckChange(lagging, healthy);
+  assert.equal(first.level, 'ok');
+  assert.equal(confirmCheckChange(healthy, first).pending, undefined);
+  const second = confirmCheckChange(lagging, first);
+  assert.equal(second.level, 'ok');
+  assert.equal(confirmCheckChange(lagging, second).level, 'critical');
 });
 
 test('incident email is deduplicated, unknown evidence does not resolve it, and recovery sends once', () => {

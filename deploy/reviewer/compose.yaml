@@ -1,0 +1,22 @@
+services:
+  ollama:
+    image: ollama/ollama@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+    container_name: nutsnews-article-ollama
+    restart: unless-stopped
+    cpus: 3
+    mem_limit: 4200m
+    memswap_limit: 4200m
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_MAX_LOADED_MODELS: 1
+      OLLAMA_KEEP_ALIVE: 24h
+    volumes:
+      - models:/root/.ollama
+volumes:
+  models:
+    name: nutsnews-article-ollama

@@ -1,0 +1,25 @@
+[Unit]
+Description=Cloudflare Tunnel for the NutsNews article reviewer
+After=nutsnews-article-ai.service network-online.target
+Wants=nutsnews-article-ai.service network-online.target
+
+[Service]
+Type=simple
+DynamicUser=true
+LoadCredential=tunnel-token:/etc/nutsnews-article-ai/tunnel-token
+ExecStart=/usr/local/bin/nutsnews-observability-cloudflared --no-autoupdate tunnel run --token-file ${CREDENTIALS_DIRECTORY}/tunnel-token
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
