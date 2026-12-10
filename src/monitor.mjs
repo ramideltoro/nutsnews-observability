@@ -2,60 +2,38 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { check, collect, loadPublishingHistory } from './checks.mjs';
 import { easternDate, renderDailyReport } from './report.mjs';
 import { dailyReportDate, loadState, saveState, updateState } from './state.mjs';
+import { cloudflareMailer } from './mail.mjs';
 
 const stateDir = process.env.STATE_DIRECTORY || process.env.OBSERVABILITY_STATE_DIR || './state';
 const interval = 30_000;
 const dryRun = process.argv.includes('--dry-run');
 const sendPreview = process.argv.includes('--send-preview');
+const send = dryRun ? null : cloudflareMailer({ url: process.env.MAIL_GATEWAY_URL, token: process.env.MAIL_GATEWAY_TOKEN });
+const mailProvider = 'Cloudflare Email Service';
 
 function emailCheck(email, pending) {
   if (!email) return check('email', 'unknown', 'No email delivery recorded yet', { pending });
   const success = email.ok;
-  return check('email', success ? 'ok' : 'critical', success ? 'Mail provider accepted the last notification' : email.detail, {
+  return check('email', success ? 'ok' : 'critical', success ? `${email.provider ?? 'Mail provider'} accepted the last notification` : email.detail, {
     lastAttempt: email.at, pending, lastKind: email.kind,
   });
-}
-
-async function send(message) {
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    redirect: 'error',
-    headers: {
-      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json',
-      'Idempotency-Key': `nutsnews-observability/${message.id}`,
-    },
-    body: JSON.stringify({
-      from: process.env.REPORT_FROM,
-      to: [process.env.REPORT_TO],
-      subject: message.subject,
-      text: message.text,
-      html: message.html,
-      tags: [{ name: 'nutsnews_observability', value: message.kind }],
-    }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok) throw new Error(`Mail provider returned HTTP ${response.status}`);
-  const payload = await response.json();
-  if (typeof payload.id !== 'string') throw new Error('Mail provider response had no delivery ID');
-  return payload.id;
 }
 
 async function deliver(state) {
   let processed = 0;
   for (const message of state.outbox) {
     if (processed >= 4) break;
-    if (state.email?.ok === false && Date.now() - Date.parse(state.email.at) < 120_000) break;
+    if (state.email?.provider === mailProvider && state.email.ok === false && Date.now() - Date.parse(state.email.at) < 120_000) break;
     const at = new Date().toISOString();
     try {
       const messageId = await send(message);
-      state.email = { ok: true, at, kind: message.kind };
+      state.email = { ok: true, at, kind: message.kind, provider: mailProvider };
       console.log(`Email accepted | ${message.kind} | ${messageId}`);
       processed += 1;
     } catch (error) {
-      const detail = /^(Mail provider returned HTTP \d{3}|Mail provider response had no delivery ID)$/.test(error.message)
-        ? error.message : 'Mail provider request failed';
-      state.email = { ok: false, at, failureSince: state.email?.failureSince || at, kind: message.kind, detail };
+      const detail = /^(Cloudflare email gateway returned HTTP \d{3}|Cloudflare Email Service returned no delivery ID)$/.test(error.message)
+        ? error.message : 'Cloudflare email request failed';
+      state.email = { ok: false, at, failureSince: state.email?.failureSince || at, kind: message.kind, detail, provider: mailProvider };
       console.error(`Email delivery failed | ${message.kind} | ${detail}`);
       break;
     }
@@ -92,9 +70,7 @@ async function tick() {
 }
 
 if (!dryRun) {
-  for (const name of ['NUTSNEWS_BACKEND_API_TOKEN', 'RESEND_API_KEY', 'REPORT_FROM', 'REPORT_TO']) {
-    if (!process.env[name]) throw new Error(`Missing ${name}`);
-  }
+  if (!process.env.NUTSNEWS_BACKEND_API_TOKEN) throw new Error('Missing NUTSNEWS_BACKEND_API_TOKEN');
 }
 
 do {

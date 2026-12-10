@@ -48,7 +48,13 @@ The production host is the NutsNews VPS. The dashboard binds to loopback port 47
 5. Route the tunnel ingress for `observability.nutsnews.com` to `http://127.0.0.1:4727`, publish the proxied DNS record, and verify HTTPS. Configure Grafana Cloud Synthetics to expect the `ok` response body on `/healthz`.
 6. Confirm the phone or desktop Google flow, deny an unlisted account, and confirm the daily report and incident emails.
 
-The monitor owns the persistent state and outbox at `/var/lib/nutsnews-observability/state.json`. The web user can read the snapshot through the service group. It has no access to the backend and email credentials. Resend uses a dedicated domain-scoped sending key and idempotency keys. Unsent reports and notifications remain queued across service restarts.
+The monitor owns the persistent state and outbox at `/var/lib/nutsnews-observability/state.json`. The web user can read the snapshot through the service group. It has no access to the backend and email credentials. Unsent reports and notifications remain queued across service restarts.
+
+### Cloudflare email
+
+The monitor sends reports, incident alerts, and recoveries to a dedicated Worker with a Cloudflare Email Service binding. Verify the destination in Cloudflare Email Service before deploying. The binding restricts the sender and destination, and the Worker accepts submissions authenticated with `MAIL_GATEWAY_TOKEN`. Durable Object receipts deduplicate retries of accepted messages for 24 hours.
+
+Deploy the email Worker with `node deploy/provision-mail-worker.mjs`. Provide `CLOUDFLARE_ACCOUNT_ID`, a Cloudflare API token with Workers deployment access, `MAIL_FROM_ADDRESS`, `MAIL_TO_ADDRESS`, and a random URL-safe `MAIL_GATEWAY_TOKEN` of at least 43 characters. Put the Worker URL and the same gateway token in the monitor's root-owned `monitor.env`. Run `--send-preview` with the monitor environment to verify acceptance before restarting the collector.
 
 To send the configured recipient a fresh layout preview, run the collector entry point with `--send-preview` and the monitor service's environment. The preview does not advance the daily schedule or write collector state.
 
