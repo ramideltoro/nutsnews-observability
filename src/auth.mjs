@@ -6,6 +6,15 @@ export const sessionCookie = '__Host-nutsnews-observability';
 const cookieOptions = '; Path=/; Secure; HttpOnly; SameSite=Lax';
 export const callbackPath = '/api/auth/callback/google';
 
+function localReturnPath(value, publicOrigin) {
+  if (!value?.startsWith('/admin') || value.startsWith('//')) return '/';
+  const target = new URL(value, publicOrigin);
+  return target.origin === publicOrigin &&
+    (target.pathname === '/admin' || target.pathname.startsWith('/admin/'))
+    ? target.pathname + target.search
+    : '/';
+}
+
 export const cookie = (name, token, seconds) => `${name}=${token}; Max-Age=${seconds}${cookieOptions}`;
 const random = () => randomBytes(32).toString('base64url');
 const decode = value => JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
@@ -80,7 +89,7 @@ export function authenticator({ clientId, clientSecret, signingKey, publicOrigin
       && verifyClaims(decode(payload), { clientId, email: authEmail, nonce });
   }
 
-  function login() {
+  function login(returnTo) {
     const state = random();
     const nonce = random();
     const verifier = random();
@@ -91,7 +100,7 @@ export function authenticator({ clientId, clientSecret, signingKey, publicOrigin
       code_challenge: createHash('sha256').update(verifier).digest('base64url'),
       prompt: 'select_account',
     });
-    return { location: destination.toString(), cookie: cookie(oauthCookie, sign({ kind: 'oauth', state, nonce, verifier, exp: Date.now() + 600_000 }), 600) };
+    return { location: destination.toString(), cookie: cookie(oauthCookie, sign({ kind: 'oauth', state, nonce, verifier, returnTo: localReturnPath(returnTo, publicOrigin), exp: Date.now() + 600_000 }), 600) };
   }
 
   async function callback(headers, url) {
@@ -112,7 +121,10 @@ export function authenticator({ clientId, clientSecret, signingKey, publicOrigin
     const data = await response.json();
     if (typeof data.id_token !== 'string' || !await verifyGoogleToken(data.id_token, pending.nonce)) return { status: 403, clear };
     const duration = 12 * 3600;
-    return { status: 303, clear, session: cookie(sessionCookie, sign({ kind: 'session', email: authEmail, exp: Date.now() + duration * 1000 }), duration) };
+    return {
+      status: 303, clear, returnTo: localReturnPath(pending.returnTo, publicOrigin),
+      session: cookie(sessionCookie, sign({ kind: 'session', email: authEmail, exp: Date.now() + duration * 1000 }), duration),
+    };
   }
 
   return {

@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { authenticator, callbackPath, cookie, sessionCookie } from './auth.mjs';
 import { loadState } from './state.mjs';
+import { createAdminGateway, isAdminPath } from './admin-gateway.mjs';
 
 const env = process.env;
 const publicOrigin = env.PUBLIC_ORIGIN || 'https://observability.nutsnews.com';
@@ -15,6 +16,9 @@ if (new URL(publicOrigin).protocol !== 'https:') throw new Error('PUBLIC_ORIGIN 
 const auth = authenticator({
   clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET,
   signingKey: env.SESSION_SIGNING_KEY, publicOrigin, email: env.ALLOWED_EMAIL,
+});
+const adminGateway = env.ADMIN_ORIGIN_SIGNING_KEY_FILE && createAdminGateway({
+  keyFile: env.ADMIN_ORIGIN_SIGNING_KEY_FILE, publicOrigin, email: env.ALLOWED_EMAIL.toLowerCase(),
 });
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 const levels = { ok: 'Healthy', warning: 'Degraded', critical: 'Critical', unknown: 'Unknown', recovered: 'Recovered' };
@@ -34,8 +38,9 @@ function layout(title, body, refresh = false) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refresh ? '<meta http-equiv="refresh" content="60">' : ''}<title>${escape(title)}</title><style>${styles}</style></head><body>${body}</body></html>`;
 }
 
-function loginPage(detail) {
-  return layout('Sign in · NutsNews Observability', `<main class="panel login"><div class="brand"><b>Nuts</b>News</div><h1>Observability</h1><p class="muted">${escape(detail)}</p><a class="button signin" href="/signin">Continue with Google</a></main>`);
+function loginPage(detail, returnTo) {
+  const signinHref = returnTo ? `/signin?returnTo=${encodeURIComponent(returnTo)}` : '/signin';
+  return layout('Sign in · NutsNews Observability', `<main class="panel login"><div class="brand"><b>Nuts</b>News</div><h1>Observability</h1><p class="muted">${escape(detail)}</p><a class="button signin" href="${signinHref}">Continue with Google</a></main>`);
 }
 
 function dashboard(state) {
@@ -53,7 +58,7 @@ function dashboard(state) {
       return `<li><time datetime="${escape(incident.since)}">Open since ${displayTime(incident.since)}</time><div><strong class="${incident.level}">${levels[incident.level]}</strong> · ${escape(row?.label ?? id)}</div><p>${escape(row?.detail ?? 'Awaiting a new measurement')}</p></li>`;
     }).join('');
   const simpleList = items => `<ul class="titles">${items.map(text => `<li>${escape(text)}</li>`).join('')}</ul>`;
-  return layout('NutsNews Observability', `<div class="shell"><header class="top"><span class="brand"><b>Nuts</b>News</span><form method="post" action="/signout"><button type="submit">Sign out</button></form></header><main>
+  return layout('NutsNews Observability', `<div class="shell"><header class="top"><span class="brand"><b>Nuts</b>News</span>${adminGateway ? '<a class="button" href="/admin">Admin dashboards</a>' : ''}<form method="post" action="/signout"><button type="submit">Sign out</button></form></header><main>
 <section class="hero"><div><h1>Production health</h1><p class="muted">Live checks and incidents for NutsNews</p></div><p class="small">Last checked <time datetime="${escape(state.generatedAt)}">${displayTime(state.generatedAt)}</time></p></section>
 ${stale(state) ? '<p class="notice">Monitoring data is stale. Check the collector before relying on these results.</p>' : ''}
 <div class="cards"><div class="card"><strong class="ok">${count('ok')}</strong><span>Healthy checks</span></div><div class="card"><strong class="warning">${count('warning')}</strong><span>Degraded checks</span></div><div class="card"><strong class="critical">${count('critical')}</strong><span>Critical checks</span></div><div class="card"><strong>${Number.isFinite(signal?.last24Hours) ? signal.last24Hours : '—'}</strong><span>Articles published in 24 hr</span></div></div>
@@ -83,6 +88,7 @@ function respond(res, status, content, extra = {}) {
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, publicOrigin);
+    if (url.origin !== publicOrigin) return respond(res, 404, 'Not found');
     if (req.method === 'GET' && url.pathname === '/healthz') {
       const state = await loadState(stateDir);
       const mailFailure = state.email?.ok === false && Date.now() - Date.parse(state.email.failureSince) > 300_000;
@@ -90,18 +96,25 @@ const server = createServer(async (req, res) => {
       return respond(res, healthy ? 200 : 503, healthy ? 'ok\n' : 'unavailable\n', { 'Content-Type': 'text/plain; charset=utf-8' });
     }
     if (req.method === 'GET' && url.pathname === '/signin') {
-      const result = auth.login();
+      const result = auth.login(url.searchParams.get('returnTo'));
       return respond(res, 303, '', { Location: result.location, 'Set-Cookie': result.cookie });
     }
     if (req.method === 'GET' && url.pathname === callbackPath) {
       const result = await auth.callback(req.headers, url);
-      if (result.session) return respond(res, 303, '', { Location: '/', 'Set-Cookie': [result.clear, result.session] });
+      if (result.session) return respond(res, 303, '', { Location: result.returnTo, 'Set-Cookie': [result.clear, result.session] });
       return respond(res, 403, loginPage('Access is limited to the authorized Google account.'), { 'Set-Cookie': result.clear });
     }
     if (req.method === 'POST' && url.pathname === '/signout' && req.headers.origin === publicOrigin) {
       return respond(res, 303, '', { Location: '/', 'Set-Cookie': cookie(sessionCookie, '', 0) });
     }
-    if (!auth.signedIn(req.headers)) return respond(res, 401, loginPage('Sign in with your authorized Google account.'));
+    if (!auth.signedIn(req.headers)) {
+      const returnTo = adminGateway && req.method === 'GET' && isAdminPath(url.pathname) ? url.pathname + url.search : undefined;
+      return respond(res, 401, loginPage('Sign in with your authorized Google account.', returnTo));
+    }
+    if (adminGateway && req.method === 'GET' && url.pathname === '/admin/login') {
+      return respond(res, 303, '', { Location: '/admin' });
+    }
+    if (adminGateway?.(req, res, url)) return;
     if (req.method !== 'GET' || url.pathname !== '/') return respond(res, 404, 'Not found', { 'Content-Type': 'text/plain' });
     return respond(res, 200, dashboard(await loadState(stateDir)));
   } catch {
