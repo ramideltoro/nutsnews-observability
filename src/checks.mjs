@@ -13,7 +13,10 @@ const edge = 'https://nutsnews-worker-0.nutsnews.workers.dev/public-feed-snapsho
 const edgeLanguages = ['fr', 'ja', 'de-CH', 'de', 'el'];
 const primaryOrigin = 'https://vps.nutsnews.com/readyz';
 const secondary = 'https://nutsnews.vercel.app/readyz';
+const netlify = 'https://nutsnews-standby.netlify.app/readyz';
 const dnsFailover = 'https://nutsnews-dns-failover.nutsnews.workers.dev/healthz';
+const feedDeliveryThresholds = { warning: 5 * minutes, critical: 15 * minutes };
+const edgeDeliveryThresholds = { warning: 3 * hours, critical: 6 * hours };
 
 const checks = {
   website: ['Public website', 'Reader experience'],
@@ -25,6 +28,7 @@ const checks = {
   localizedEdge: ['Translated edge feeds', 'Reader experience'],
   primaryOrigin: ['VPS origin readiness', 'Reader experience'],
   failoverOrigin: ['Vercel failover origin', 'Reader experience'],
+  netlifyOrigin: ['Netlify production standby', 'Reader experience'],
   dnsFailover: ['DNS failover controller', 'Reader experience'],
   database: ['Production database', 'Ingestion and storage'],
   ingestion: ['RSS scheduler', 'Ingestion and storage'],
@@ -207,7 +211,9 @@ export function compareFeedDelivery(id, source, observed, now, description, prev
   const firstMissing = lastMissing > actual ? Math.min(lastMissing, expected) : expected;
   metrics.firstMissing = new Date(firstMissing).toISOString();
   const age = now - firstMissing;
-  const level = age >= 15 * minutes ? 'critical' : age >= 5 * minutes ? 'warning' : 'ok';
+  const { warning, critical } = id === 'edge' || id === 'localizedEdge'
+    ? edgeDeliveryThresholds : feedDeliveryThresholds;
+  const level = age >= critical ? 'critical' : age >= warning ? 'warning' : 'ok';
   return check(id, level, `${description.pending} · at least ${ageLabel(age)} behind`, metrics);
 }
 
@@ -218,7 +224,7 @@ export function confirmCheckChange(row, previous, requiredSamples = 3) {
   return {
     ...row,
     level: previous.level,
-    detail: `${row.detail} · confirming change (${count}/${requiredSamples})`,
+    detail: `${row.level === 'ok' ? 'Confirming recovery' : 'Confirming severity change'} (${count}/${requiredSamples}) · ${row.detail}`,
     pending: { level: row.level, count },
   };
 }
@@ -296,7 +302,10 @@ async function localizedEdgeCheck(durableLatest, now, previous) {
   const levels = ['critical', 'warning', 'unknown', 'ok'];
   const level = levels.find(value => result.some(feed => feed.level === value));
   const affected = result.filter(feed => feed.level === level).map(feed => feed.language).join(', ');
-  const detail = level === 'ok' ? 'All five translated snapshots match the saved feed'
+  const lagging = result.filter(feed => feed.firstMissing).map(feed => feed.language).join(', ');
+  const detail = level === 'ok' ? (lagging
+    ? `Translated snapshots within the lag allowance · behind: ${lagging}`
+    : 'All five translated snapshots match the saved feed')
     : level === 'unknown' ? 'Freshness comparison is unavailable' : `Check translated snapshots for ${affected}`;
   return check('localizedEdge', level, detail, { feeds: result });
 }
@@ -327,6 +336,20 @@ async function failoverOriginCheck() {
     return check('failoverOrigin', 'warning', 'Failover returned an unexpected readiness response');
   }
   return check('failoverOrigin', 'ok', 'Vercel failover origin is ready');
+}
+
+export function evaluateNetlifyReadiness(data) {
+  if (data?.ok !== true || data.ready !== true || data.deploymentTarget !== 'netlify-production') {
+    return check('netlifyOrigin', 'warning', 'Netlify returned an unexpected production readiness response');
+  }
+  const sourceCommit = typeof data.sourceCommit === 'string' ? data.sourceCommit : null;
+  const buildId = typeof data.buildId === 'string' ? data.buildId : null;
+  const detail = sourceCommit ? `Netlify production standby is ready · commit ${sourceCommit.slice(0, 7)}` : 'Netlify production standby is ready';
+  return check('netlifyOrigin', 'ok', detail, { sourceCommit, buildId });
+}
+
+async function netlifyOriginCheck() {
+  return evaluateNetlifyReadiness(await (await request(netlify)).json());
 }
 
 async function sourcesCheck(now) {
@@ -425,7 +448,7 @@ export async function collect(now, stateDir, previous) {
       ? last : timed(id, fn, 'warning').then(row => ({ ...row, checkedAt: new Date(now).toISOString() }));
   };
   const durableRead = durableFeedTimestamps();
-  const [website, articleApi, database, publishing, durable, edgeProbe, localized, origin, failover, dns, primary, fallback, sources, backups, host, kernelMemory] = await Promise.all([
+  const [website, articleApi, database, publishing, durable, edgeProbe, localized, origin, failover, netlifyStandby, dns, primary, fallback, sources, backups, host, kernelMemory] = await Promise.all([
     timed('website', websiteCheck),
     timed('articleApi', articleApiCheck),
     databaseChecks(now),
@@ -435,6 +458,7 @@ export async function collect(now, stateDir, previous) {
     slow('localizedEdge', async () => localizedEdgeCheck((await durableRead).snapshot, now, cached('localizedEdge'))),
     timed('primaryOrigin', primaryOriginCheck),
     slow('failoverOrigin', failoverOriginCheck),
+    slow('netlifyOrigin', netlifyOriginCheck),
     slow('dnsFailover', dnsFailoverCheck),
     timed('localAI', async () => {
       const data = await (await request(localAI)).json();
@@ -460,6 +484,6 @@ export async function collect(now, stateDir, previous) {
   }, cached('edge'));
   const snapshot = confirmCheckChange({ ...edgeProbe, ...edgeDelivery, metrics: { ...edgeProbe.metrics, ...edgeDelivery.metrics } }, cached('edge'));
   const resourceCheck = host.metrics.disk >= 95 || host.metrics.memory <= 5 ? host : confirmCheckChange(host, cached('host'));
-  return [website, articleApi, publishing, databaseFeed, readerFeed, snapshot, localized, origin, failover, dns, ...database, sources, backups, primary, fallback, resourceCheck, kernelMemory]
+  return [website, articleApi, publishing, databaseFeed, readerFeed, snapshot, localized, origin, failover, netlifyStandby, dns, ...database, sources, backups, primary, fallback, resourceCheck, kernelMemory]
     .map(row => ({ checkedAt: new Date(now).toISOString(), ...row }));
 }

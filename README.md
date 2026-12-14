@@ -11,10 +11,11 @@ The daily email leads with active issues and publishing totals. It includes a se
 | Homepage and article API | Public HTTPS, expected HTML, valid article JSON | On a failing 30-second poll |
 | Publishing | Latest actual publish timestamp in production PostgreSQL | Degraded at 6 hours and critical at 12 hours |
 | Database snapshot and public feed delivery | Compare the newest publishable article, materialized snapshot, and public API separately | Degraded after 5 minutes and critical after 15 minutes |
-| Edge feed | Compare the published Cloudflare snapshot with the materialized database snapshot | Same delivery thresholds, confirmed over three consecutive probes |
-| Translated edge feeds | Check French, Japanese, Swiss German, German, and Greek against the database snapshot | Same delivery thresholds. Sampled every 5 minutes |
+| Edge feed | Compare the published Cloudflare snapshot with the materialized database snapshot | Lag warns at 3 hours and becomes critical at 6 hours, confirmed over three probes. Probe failures retain their own checks |
+| Translated edge feeds | Check French, Japanese, Swiss German, German, and Greek against the database snapshot | Lag warns at 3 hours and becomes critical at 6 hours. Sampled every 5 minutes |
 | VPS origin and DNS failover controller | Check primary origin readiness directly and the controller heartbeat | When readiness or the controller heartbeat fails |
 | Vercel failover origin | Validate the standby origin's public readiness response | On failed readiness, including disabled deployments. Sampled every 5 minutes |
+| Netlify production standby | Validate readiness and record the deployment commit at `nutsnews-standby.netlify.app/readyz` | On failed production readiness. Sampled every 5 minutes |
 | Database and scheduler | Authenticated read through the production API, newest scheduled run, and recent shard activity | DB read failure, scheduled-run failure, degraded at 12 minutes with no run, critical at 20 minutes |
 | RSS sources | Latest status and age for active sources | Degraded below 85% healthy and critical below 25%. Sampled every 5 minutes |
 | Primary AI and OpenAI fallback | Verify the primary endpoint and installed Qwen model, and check recorded fallback production decisions | Primary unavailable, fallback technical error, including an HTTP 429 |
