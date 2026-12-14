@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, evaluateKernelMemory, evaluateNetlifyReadiness, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
+import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, evaluateKernelMemory, evaluateNetlifyReadiness, freshness, check, loadAiOperationTotals, loadPublishingHistory } from '../src/checks.mjs';
 import { updateState, newState } from '../src/state.mjs';
 import { verifyClaims, authenticator } from '../src/auth.mjs';
 import { renderDailyReport } from '../src/report.mjs';
@@ -8,6 +8,24 @@ import { renderDailyReport } from '../src/report.mjs';
 const time = Date.parse('2026-12-07T13:07:00Z');
 const minutes = 60_000;
 const row = (offset, reason) => ({ ai_provider: 'openai', reviewed_at: new Date(time + offset).toISOString(), reason });
+
+test('AI operation totals count both providers and distinguish zero from unavailable data', async () => {
+  const hours24 = 24 * 60 * minutes;
+  const usage = (started, local, openai) => ({
+    run_started_at: new Date(started).toISOString(), local_ai_call_count: local, openai_call_count: openai,
+  });
+  const response = usageRunRows => ({ rows: [{ usageRunRows }] });
+  const totals = await loadAiOperationTotals(time, async (operation, options) => {
+    assert.equal(operation, 'load-admin-ai-usage');
+    assert.equal(options.since, new Date(time - hours24).toISOString());
+    return response([usage(time - hours24, 4, 0), usage(time - minutes, 2, 1), usage(time + 1, 99, 99)]);
+  });
+  assert.deepEqual(totals, { local: 6, openai: 1 });
+  assert.deepEqual(await loadAiOperationTotals(time, async () => response([])), { local: 0, openai: 0 });
+  assert.equal(await loadAiOperationTotals(time, async () => response([usage(time, 6, null)])), null);
+  assert.equal(await loadAiOperationTotals(time, async (_, { limit }) => response(Array(limit))), null);
+  assert.equal(await loadAiOperationTotals(time, async () => { throw new Error('Backend unavailable'); }), null);
+});
 
 test('OpenAI credit incident stays open until a later successful review', () => {
   const failed = row(-9, 'OpenAI request failed: 429');
