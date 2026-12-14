@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, evaluateKernelMemory, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
+import { compareFeedDelivery, confirmCheckChange, evaluateFallback, evaluateIngestion, evaluateKernelMemory, evaluateNetlifyReadiness, freshness, check, loadPublishingHistory } from '../src/checks.mjs';
 import { updateState, newState } from '../src/state.mjs';
 import { verifyClaims, authenticator } from '../src/auth.mjs';
 import { renderDailyReport } from '../src/report.mjs';
@@ -45,8 +45,33 @@ test('brief edge inconsistency does not open an incident, while consecutive lag 
   const second = confirmCheckChange(lagging, first);
   assert.equal(second.level, 'ok');
   assert.equal(confirmCheckChange(lagging, second).level, 'critical');
+  assert.match(confirmCheckChange(healthy, lagging).detail, /Confirming recovery/);
 });
 
+test('edge lag allows two hours and retains warning and critical thresholds', () => {
+  const expected = new Date(time).toISOString();
+  const observed = new Date(time - 4 * 60 * minutes).toISOString();
+  const description = { current: 'Current', pending: 'Behind' };
+  for (const id of ['edge', 'localizedEdge']) {
+    const state = newState();
+    const checkAt = age => compareFeedDelivery(id, expected, observed, time + age * minutes, description);
+    updateState(state, [checkAt(120)], time + 120 * minutes, 23);
+    assert.equal(state.incidents[id], undefined);
+    assert.equal(checkAt(179).level, 'ok');
+    assert.equal(checkAt(180).level, 'warning');
+    assert.equal(checkAt(359).level, 'warning');
+    assert.equal(checkAt(360).level, 'critical');
+  }
+  assert.equal(compareFeedDelivery('readerFeed', expected, observed, time + 15 * minutes, description).level, 'critical');
+});
+
+test('Netlify standby verifies the production target and records build identity', () => {
+  const payload = { ok: true, ready: true, deploymentTarget: 'netlify-production', sourceCommit: 'abcdef123', buildId: '10-1', productionWritesPaused: true };
+  assert.deepEqual(evaluateNetlifyReadiness(payload).metrics, { sourceCommit: 'abcdef123', buildId: '10-1' });
+  assert.equal(evaluateNetlifyReadiness(payload).level, 'ok');
+  assert.equal(evaluateNetlifyReadiness({ ...payload, ready: false }).level, 'warning');
+  assert.equal(evaluateNetlifyReadiness({ ...payload, deploymentTarget: 'vercel-production' }).level, 'warning');
+});
 test('kernel memory check distinguishes fresh process kills from old evidence and duplicate log lines', () => {
   const now = Date.parse('2026-01-01T01:00:00Z');
   const old = 'Dec 29 00:00:00 vps kernel: Memory cgroup out of memory: Killed process 11 (next-server)';
