@@ -1,11 +1,12 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { check, collect, loadPublishingHistory } from './checks.mjs';
+import { check, collect, loadAiOperationTotals, loadPublishingHistory } from './checks.mjs';
 import { easternDate, renderDailyReport } from './report.mjs';
 import { dailyReportDate, loadState, saveState, updateState } from './state.mjs';
 import { cloudflareMailer } from './mail.mjs';
 
 const stateDir = process.env.STATE_DIRECTORY || process.env.OBSERVABILITY_STATE_DIR || './state';
 const interval = 30_000;
+const aiUsageInterval = 5 * 60_000;
 const dryRun = process.argv.includes('--dry-run');
 const sendPreview = process.argv.includes('--send-preview');
 const send = dryRun ? null : cloudflareMailer({ url: process.env.MAIL_GATEWAY_URL, token: process.env.MAIL_GATEWAY_TOKEN });
@@ -46,10 +47,13 @@ async function tick() {
   const now = Date.now();
   const state = await loadState(stateDir);
   const needsHistory = dryRun || sendPreview || dailyReportDate(state, now);
-  const [checks, history] = await Promise.all([
+  const needsAiUsage = now - (state.aiUsage?.checkedAt ?? 0) >= aiUsageInterval;
+  const [checks, history, aiTotals] = await Promise.all([
     collect(now, stateDir, state.checks),
     needsHistory ? loadPublishingHistory(now) : null,
+    needsAiUsage ? loadAiOperationTotals(now) : null,
   ]);
+  if (needsAiUsage) state.aiUsage = { checkedAt: now, totals: aiTotals };
   checks.push(emailCheck(state.email, state.outbox.length));
   updateState(state, checks, now, 8, history);
   if (dryRun) {

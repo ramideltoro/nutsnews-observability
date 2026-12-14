@@ -34,7 +34,7 @@ const checks = {
   ingestion: ['RSS scheduler', 'Ingestion and storage'],
   sources: ['RSS sources', 'Ingestion and storage'],
   backups: ['Backend backups and restore', 'Ingestion and storage'],
-  localAI: ['Primary AI reviewer', 'AI curation'],
+  localAI: ['Local AI server (primary)', 'AI curation'],
   fallback: ['OpenAI fallback', 'AI curation'],
   host: ['Observability VPS', 'Monitoring'],
   kernelMemory: ['VPS out-of-memory events', 'Monitoring'],
@@ -90,6 +90,31 @@ async function backendRead(operation, body, signal = AbortSignal.timeout(8500)) 
     signal,
   });
   return res.json();
+}
+
+export async function loadAiOperationTotals(now, read = backendRead) {
+  const since = new Date(now - 24 * hours).toISOString();
+  const limit = 5000;
+  const totals = { local: 0, openai: 0 };
+  try {
+    const response = await read('load-admin-ai-usage', { since, limit });
+    const rows = requireRows(response.rows?.[0]?.usageRunRows);
+    if (rows.length >= limit) return null;
+
+    for (const row of rows) {
+      const started = Date.parse(row.run_started_at);
+      if (!Number.isFinite(started)) return null;
+      if (started > now) continue;
+
+      const { local_ai_call_count: local, openai_call_count: openai } = row;
+      if (![local, openai].every(count => Number.isSafeInteger(count) && count >= 0)) return null;
+      totals.local += local;
+      totals.openai += openai;
+    }
+    return totals;
+  } catch {
+    return null;
+  }
 }
 
 export async function loadPublishingHistory(now, read = backendRead) {
@@ -463,9 +488,9 @@ export async function collect(now, stateDir, previous) {
     timed('localAI', async () => {
       const data = await (await request(localAI)).json();
       if (data.ok !== true || data.defaultModel !== 'qwen2.5:3b' || !data.availableModels?.includes('qwen2.5:3b')) {
-        return check('localAI', 'warning', 'Reviewer responded but qwen2.5:3b is unavailable');
+        return check('localAI', 'warning', 'Server responded but qwen2.5:3b is unavailable');
       }
-      return check('localAI', 'ok', 'Reviewer is reachable with qwen2.5:3b installed');
+      return check('localAI', 'ok', 'Server is reachable with qwen2.5:3b installed');
     }, 'warning'),
     timed('fallback', async () => evaluateFallback(requireRows(await backendRead('load-admin-article-review-rows', { limit: 150 })), now), 'unknown'),
     slow('sources', () => sourcesCheck(now)),

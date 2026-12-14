@@ -27,6 +27,7 @@ const timestamp = new Intl.DateTimeFormat('en-US', {
 });
 const displayTime = value => Number.isFinite(Date.parse(value)) ? timestamp.format(new Date(value)) : 'Awaiting first check';
 const stale = state => !state.generatedAt || Date.now() - Date.parse(state.generatedAt) > 120_000;
+const countFormat = new Intl.NumberFormat('en-US');
 
 const styles = `
 :root{color-scheme:dark;--bg:#101411;--panel:#181e19;--stroke:#303b32;--muted:#b2bdb4;--text:#edf3ed;--accent:#d1f28c;--danger:#ffaeaa;--warning:#f2d28a}
@@ -41,6 +42,18 @@ function layout(title, body, refresh = false) {
 function loginPage(detail, returnTo) {
   const signinHref = returnTo ? `/signin?returnTo=${encodeURIComponent(returnTo)}` : '/signin';
   return layout('Sign in · NutsNews Observability', `<main class="panel login"><div class="brand"><b>Nuts</b>News</div><h1>Observability</h1><p class="muted">${escape(detail)}</p><a class="button signin" href="${signinHref}">Continue with Google</a></main>`);
+}
+
+function aiOperationsPanel(usage) {
+  const totals = usage?.totals;
+  const checkedAt = Number.isFinite(usage?.checkedAt) ? new Date(usage.checkedAt).toISOString() : null;
+  return `<section class="panel subpanel"><h2>AI operations in the last 24 hours</h2>
+<p class="titles muted">Article reviews and summary translations recorded by NutsNews Workers.</p>
+${totals ? `<dl class="rows">
+<div class="row"><dt>Local AI (primary)</dt><dd><strong>${countFormat.format(totals.local)}</strong></dd></div>
+<div class="row"><dt>OpenAI (fallback)</dt><dd><strong>${countFormat.format(totals.openai)}</strong></dd></div>
+</dl>` : '<p class="titles muted">Provider totals are unavailable.</p>'}
+${checkedAt ? `<p class="titles small">Last checked <time datetime="${checkedAt}">${displayTime(checkedAt)}</time></p>` : ''}</section>`;
 }
 
 function dashboard(state) {
@@ -64,6 +77,7 @@ ${stale(state) ? '<p class="notice">Monitoring data is stale. Check the collecto
 <div class="cards"><div class="card"><strong class="ok">${count('ok')}</strong><span>Healthy checks</span></div><div class="card"><strong class="warning">${count('warning')}</strong><span>Degraded checks</span></div><div class="card"><strong class="critical">${count('critical')}</strong><span>Critical checks</span></div><div class="card"><strong>${Number.isFinite(signal?.last24Hours) ? signal.last24Hours : '—'}</strong><span>Articles published in 24 hr</span></div></div>
 <div class="grid"><section class="panel"><h2>Component checks</h2>${checks || '<p class="titles muted">The first monitoring cycle is pending.</p>'}</section><div>
 <section class="panel"><h2>Open incidents</h2>${openIncidents ? `<ul class="events">${openIncidents}</ul>` : '<p class="titles muted">No incidents are open.</p>'}</section>
+${aiOperationsPanel(state.aiUsage)}
 <section class="panel subpanel"><h2>Recent incidents</h2>${timeline ? `<ul class="events">${timeline}</ul>` : '<p class="titles muted">No incident changes recorded.</p>'}</section>
 ${titles.length ? `<section class="panel subpanel"><h2>Latest public articles</h2>${simpleList(titles)}</section>` : ''}
 ${rssProblems.length ? `<section class="panel subpanel"><h2>RSS failures</h2>${simpleList(rssProblems.map(feed => `${feed.source} · ${feed.status}`))}</section>` : ''}
